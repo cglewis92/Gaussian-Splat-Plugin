@@ -1,0 +1,32 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "World Labs Gaussian Splat",
+	"Description": "Import and render World Labs Marble Gaussian splats (.ply/.spz) with mesh-based relighting and shadow proxies.",
+	"Category": "Rendering",
+	"CreatedBy": "World Labs Unreal Plugin",
+	"CreatedByURL": "",
+	"DocsURL": "https://docs.worldlabs.ai/",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "WorldLabsSplat",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformAllowList": [ "Win64" ]
+		},
+		{
+			"Name": "WorldLabsSplatEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64" ]
+		}
+	]
+}

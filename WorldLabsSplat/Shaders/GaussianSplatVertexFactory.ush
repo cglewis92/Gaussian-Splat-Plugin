@@ -1,0 +1,558 @@
+/*=============================================================================
+	GaussianSplatVertexFactory.ush
+	Custom Gaussian splat vertex factory (point-sprite style).
+=============================================================================*/
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/VertexFactoryCommon.ush"
+#include "/Engine/Generated/UniformBuffers/GaussianSplatVF.ush"
+
+/**
+ * Vertex attributes from the bound quad VB + instance ID.
+ */
+struct FVertexFactoryInput
+{
+	float3 Position : ATTRIBUTE0;
+	uint VertexId : SV_VertexID;
+	uint InstanceId : SV_InstanceID;
+
+	VF_MOBILE_MULTI_VIEW_DECLARE_INPUT_BLOCK()
+};
+
+/**
+ * Attributes interpolated VS → PS.
+ * Color is per-splat (SH + opacity from point buffers) — nointerpolation.
+ * TexCoord stores quad corner in [-1,1] for pixel-shader Gaussian falloff.
+ */
+struct FVertexFactoryInterpolantsVSToPS
+{
+	float2 TexCoord : TEXCOORD0;
+	half4 TangentToWorld0 : TEXCOORD1;
+	half4 TangentToWorld2 : TEXCOORD2;
+	nointerpolation float4 Color : TEXCOORD3;
+	nointerpolation float3 InvCov2D : TEXCOORD4;
+
+#if INSTANCED_STEREO
+	nointerpolation uint PackedEyeIndex : PACKED_EYE_INDEX;
+#endif
+};
+
+/**
+ * Intermediate values computed in the vertex shader.
+ */
+struct FVertexFactoryIntermediates
+{
+	float3 WorldPosition;
+	float3 PointTranslatedWorldPosition;
+	float3 TangentUp;
+	float3 TangentRight;
+	float3 TangentNormal;
+	half4 Color;
+	float3 InvCov2D;
+	FSceneDataIntermediates SceneData;
+};
+
+#include "/Engine/Private/VertexFactoryDefaultInterface.ush"
+
+FPrimitiveSceneData GetPrimitiveData(FVertexFactoryIntermediates Intermediates)
+{
+	return Intermediates.SceneData.Primitive;
+}
+
+float3 WL_SafeNormalize(float3 V)
+{
+	return V * rsqrt(max(dot(V, V), 0.01));
+}
+
+float3x3 WL_QuatToMatrix(float4 q)
+{
+	float x = q.x, y = q.y, z = q.z, w = q.w;
+	float xx = x * x, yy = y * y, zz = z * z;
+	float xy = x * y, xz = x * z, yz = y * z;
+	float wx = w * x, wy = w * y, wz = w * z;
+
+	float3x3 M;
+	M[0] = float3(1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy));
+	M[1] = float3(2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx));
+	M[2] = float3(2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy));
+	return M;
+}
+
+float3 WL_EvalSHDC(uint PointIndex)
+{
+	// Stride must match buffer packing (asset SHDegree), not the eval clamp.
+	uint PackDegree = GaussianSplatVF.SHDegree;
+	uint Base = PointIndex * (3u * (PackDegree + 1u) * (PackDegree + 1u));
+	float3 Color = float3(
+		GaussianSplatVF.SHBuffer[Base + 0],
+		GaussianSplatVF.SHBuffer[Base + 1],
+		GaussianSplatVF.SHBuffer[Base + 2]);
+	const float C0 = 0.28209479177387814;
+	return max(Color * C0 + 0.5, 0.0);
+}
+
+float3 WL_EvalSH(uint PointIndex, float3 ViewDir)
+{
+	uint PackDegree = GaussianSplatVF.SHDegree;
+	uint Degree = min(PackDegree, GaussianSplatVF.MaxSHDegree);
+	uint Base = PointIndex * (3u * (PackDegree + 1u) * (PackDegree + 1u));
+	float3 Color = float3(
+		GaussianSplatVF.SHBuffer[Base + 0],
+		GaussianSplatVF.SHBuffer[Base + 1],
+		GaussianSplatVF.SHBuffer[Base + 2]);
+
+	const float C0 = 0.28209479177387814;
+	Color = Color * C0 + 0.5;
+
+	float x = ViewDir.x;
+	float y = ViewDir.y;
+	float z = ViewDir.z;
+
+	if (Degree >= 1)
+	{
+		const float C1 = 0.4886025119029199;
+		float3 sh1 = float3(GaussianSplatVF.SHBuffer[Base + 3], GaussianSplatVF.SHBuffer[Base + 4], GaussianSplatVF.SHBuffer[Base + 5]);
+		float3 sh2 = float3(GaussianSplatVF.SHBuffer[Base + 6], GaussianSplatVF.SHBuffer[Base + 7], GaussianSplatVF.SHBuffer[Base + 8]);
+		float3 sh3 = float3(GaussianSplatVF.SHBuffer[Base + 9], GaussianSplatVF.SHBuffer[Base + 10], GaussianSplatVF.SHBuffer[Base + 11]);
+		Color += C1 * (-y * sh1 + z * sh2 - x * sh3);
+	}
+
+	// Standard 3DGS SH (Inria / SIBR). Coeff layout: RGB interleaved per basis (f_rest_*).
+	if (Degree >= 2)
+	{
+		float xx = x * x, yy = y * y, zz = z * z;
+		float xy = x * y, yz = y * z, xz = x * z;
+		const float C2_0 = 1.0925484305920792;
+		const float C2_1 = -1.0925484305920792;
+		const float C2_2 = 0.31539156525252005;
+		const float C2_3 = -1.0925484305920792;
+		const float C2_4 = 0.5462742152960396;
+		float3 sh4 = float3(GaussianSplatVF.SHBuffer[Base + 12], GaussianSplatVF.SHBuffer[Base + 13], GaussianSplatVF.SHBuffer[Base + 14]);
+		float3 sh5 = float3(GaussianSplatVF.SHBuffer[Base + 15], GaussianSplatVF.SHBuffer[Base + 16], GaussianSplatVF.SHBuffer[Base + 17]);
+		float3 sh6 = float3(GaussianSplatVF.SHBuffer[Base + 18], GaussianSplatVF.SHBuffer[Base + 19], GaussianSplatVF.SHBuffer[Base + 20]);
+		float3 sh7 = float3(GaussianSplatVF.SHBuffer[Base + 21], GaussianSplatVF.SHBuffer[Base + 22], GaussianSplatVF.SHBuffer[Base + 23]);
+		float3 sh8 = float3(GaussianSplatVF.SHBuffer[Base + 24], GaussianSplatVF.SHBuffer[Base + 25], GaussianSplatVF.SHBuffer[Base + 26]);
+		Color += C2_0 * xy * sh4 + C2_1 * yz * sh5 + C2_2 * (2.0 * zz - xx - yy) * sh6 + C2_3 * xz * sh7 + C2_4 * (xx - yy) * sh8;
+	}
+
+	if (Degree >= 3)
+	{
+		float xx = x * x, yy = y * y, zz = z * z;
+		float xy = x * y, yz = y * z, xz = x * z;
+		const float C3_0 = -0.5900435899266435;
+		const float C3_1 = 2.8906514240302305;
+		const float C3_2 = -0.4570457994644658;
+		const float C3_3 = 0.3731763325901154;
+		const float C3_4 = -0.4570457994644658;
+		const float C3_5 = 1.4453257120151152;
+		const float C3_6 = -0.5900435899266435;
+		float3 sh9  = float3(GaussianSplatVF.SHBuffer[Base + 27], GaussianSplatVF.SHBuffer[Base + 28], GaussianSplatVF.SHBuffer[Base + 29]);
+		float3 sh10 = float3(GaussianSplatVF.SHBuffer[Base + 30], GaussianSplatVF.SHBuffer[Base + 31], GaussianSplatVF.SHBuffer[Base + 32]);
+		float3 sh11 = float3(GaussianSplatVF.SHBuffer[Base + 33], GaussianSplatVF.SHBuffer[Base + 34], GaussianSplatVF.SHBuffer[Base + 35]);
+		float3 sh12 = float3(GaussianSplatVF.SHBuffer[Base + 36], GaussianSplatVF.SHBuffer[Base + 37], GaussianSplatVF.SHBuffer[Base + 38]);
+		float3 sh13 = float3(GaussianSplatVF.SHBuffer[Base + 39], GaussianSplatVF.SHBuffer[Base + 40], GaussianSplatVF.SHBuffer[Base + 41]);
+		float3 sh14 = float3(GaussianSplatVF.SHBuffer[Base + 42], GaussianSplatVF.SHBuffer[Base + 43], GaussianSplatVF.SHBuffer[Base + 44]);
+		float3 sh15 = float3(GaussianSplatVF.SHBuffer[Base + 45], GaussianSplatVF.SHBuffer[Base + 46], GaussianSplatVF.SHBuffer[Base + 47]);
+		Color += C3_0 * y * (3.0 * xx - yy) * sh9;
+		Color += C3_1 * xy * z * sh10;
+		Color += C3_2 * y * (4.0 * zz - xx - yy) * sh11;
+		Color += C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh12;
+		Color += C3_4 * x * (4.0 * zz - xx - yy) * sh13;
+		Color += C3_5 * z * (xx - yy) * sh14;
+		Color += C3_6 * x * (xx - 3.0 * yy) * sh15;
+	}
+
+	return max(Color, 0.0);
+}
+
+/**
+ * Prefer baked mesh normals when present. Otherwise approximate from the
+ * ellipsoid's shortest axis (common for anisotropic 3DGS).
+ * Mesh normals must NOT flip toward camera — that kills directional lighting.
+ */
+float3 WL_DeriveSplatNormal(uint SplatIndex, float3 Scale, float4 Rot, float3 ToCameraTranslated)
+{
+	float3 WorldN;
+	if (GaussianSplatVF.bHasNormals != 0u)
+	{
+		WorldN = mul(GetLocalToWorld3x3(), GaussianSplatVF.NormalBuffer[SplatIndex]);
+		WorldN = WL_SafeNormalize(WorldN);
+		return WorldN;
+	}
+
+	float3 LocalN;
+	if (Scale.x <= Scale.y && Scale.x <= Scale.z)
+	{
+		LocalN = float3(1, 0, 0);
+	}
+	else if (Scale.y <= Scale.z)
+	{
+		LocalN = float3(0, 1, 0);
+	}
+	else
+	{
+		LocalN = float3(0, 0, 1);
+	}
+	float3x3 R = WL_QuatToMatrix(Rot);
+	WorldN = mul(GetLocalToWorld3x3(), mul(R, LocalN));
+	WorldN = WL_SafeNormalize(WorldN);
+	// Ellipsoid fallback is unsigned — face the camera so billboards don't go black.
+	if (dot(WorldN, ToCameraTranslated) < 0.0)
+	{
+		WorldN = -WorldN;
+	}
+	return WorldN;
+}
+
+/**
+ * Relight SH0 albedo from View UB lights.
+ * Critical: when DirectionalLightColor is ~0 (no dir light in level), Diffuse must be 0.
+ * Previously a zero color became a white unit-tint and still applied full N·L — looked emissive
+ * in empty Lit levels.
+ */
+float3 WL_ApplyCustomLighting(float3 Albedo, float3 WorldNormal)
+{
+	float3 AlbedoSat = saturate(Albedo);
+
+	float3 DirColorRaw = (float3)ResolvedView.DirectionalLightColor;
+	float DirLum = max(max(DirColorRaw.r, DirColorRaw.g), DirColorRaw.b);
+
+	float3 SkyRaw = (float3)ResolvedView.SkyLightColor.rgb;
+	float SkyLum = max(max(SkyRaw.r, SkyRaw.g), SkyRaw.b);
+
+	// Soft ambient only from actual skylight — not a constant emissive floor.
+	float Ambient = 0.25 * GaussianSplatVF.AmbientScale * saturate(SkyLum);
+	// Tiny fill so completely dark levels aren't a binary on/off when debugging.
+	Ambient = max(Ambient, 0.005 * GaussianSplatVF.AmbientScale);
+
+	float3 Diffuse = 0.0.xxx;
+	if (DirLum > 1e-4)
+	{
+		float3 L = (float3)ResolvedView.DirectionalLightDirection;
+		if (dot(L, L) < 1e-6)
+		{
+			L = float3(0.0, 0.0, 1.0);
+		}
+		L = WL_SafeNormalize(L);
+
+		float3 DirTint = DirColorRaw / DirLum;
+		// Compress HDR illuminance to a stable 0..1 scale for Unlit emissive.
+		float DirIntensity = DirLum / (1.0 + DirLum);
+
+		float NdotL = abs(dot(WorldNormal, L));
+		NdotL = NdotL * NdotL;
+
+		Diffuse = DirTint * (NdotL * DirIntensity * GaussianSplatVF.DirectionalScale);
+	}
+
+	return saturate(AlbedoSat * (Ambient + Diffuse));
+}
+
+half4 WL_GetSplatColor(uint SplatIndex, float3 CenterTranslated, float3 WorldNormal)
+{
+	float3 ViewDirUE = WL_SafeNormalize(ResolvedView.TranslatedWorldCameraOrigin - CenterTranslated);
+	// SH coeffs stay in OpenGL/RUB; inverse of OpenGL→UE (-Z,X,Y).
+	float3 ViewDir = float3(ViewDirUE.y, ViewDirUE.z, -ViewDirUE.x);
+	float Opacity = saturate(GaussianSplatVF.OpacityBuffer[SplatIndex] * GaussianSplatVF.OpacityScale);
+
+	// r.WorldLabs.SplatRelightDebug: 1 = world normals, 2 = N·L grayscale
+	uint DebugMode = GaussianSplatVF.RelightDebug;
+	if (DebugMode == 1u)
+	{
+		return half4(WorldNormal * 0.5 + 0.5, Opacity);
+	}
+	if (DebugMode == 2u)
+	{
+		float3 L = WL_SafeNormalize((float3)ResolvedView.DirectionalLightDirection);
+		if (dot(L, L) < 1e-6)
+		{
+			L = float3(0.0, 0.0, 1.0);
+		}
+		float NdotL = saturate(dot(WorldNormal, L));
+		return half4(NdotL.xxx, Opacity);
+	}
+
+	float3 Color;
+	if (GaussianSplatVF.bEnableRelighting != 0u)
+	{
+		// SH DC as albedo, soft N·L shade (no HDR View light multiply into Unlit emissive).
+		Color = WL_ApplyCustomLighting(WL_EvalSHDC(SplatIndex), WorldNormal);
+	}
+	else
+	{
+		// Baked viewer look — full view-dependent SH, no scene light multiply.
+		Color = saturate(WL_EvalSH(SplatIndex, ViewDir));
+	}
+
+	return half4(Color, Opacity);
+}
+
+void WL_GetPointTangents(out float3 OutUp, out float3 OutRight, float3 PointTranslatedWorldPosition)
+{
+	// Match camera basis to view-space XY used by the Jacobian (do NOT negate Up).
+	OutRight = WL_SafeNormalize(ResolvedView.ViewRight);
+	OutUp = WL_SafeNormalize(ResolvedView.ViewUp);
+}
+
+/**
+ * Screen-space splat ellipse (Spark / Kerbl / GaussianSplats3D).
+ * View-space Σ + projective Jacobian; axes use the same mul(v, M) convention as positions.
+ */
+void WL_ProjectSplatEllipse(
+	float3 Axis0,
+	float3 Axis1,
+	float3 Axis2,
+	float3 CenterTranslated,
+	float3 ScreenX,
+	float3 ScreenY,
+	out float3 OutAxisWorld0,
+	out float3 OutAxisWorld1,
+	out float3 OutInvCovCorner)
+{
+	const float Sqrt8 = 2.82842712475;
+
+	float3 ViewPos = mul(float4(CenterTranslated, 1.0), ResolvedView.TranslatedWorldToView).xyz;
+	float Tz = abs(ViewPos.z);
+	if (Tz < 1e-2)
+	{
+		OutAxisWorld0 = 0;
+		OutAxisWorld1 = 0;
+		OutInvCovCorner = float3(Sqrt8, Sqrt8, 0);
+		return;
+	}
+
+	float2 ViewSize = ResolvedView.ViewSizeAndInvSize.xy;
+	ViewSize = max(ViewSize, float2(64.0, 64.0));
+	float2 Focal = abs(ResolvedView.ViewToClip._m00_m11) * ViewSize * 0.5;
+	Focal = max(Focal, float2(8.0, 8.0));
+
+	float Sx = Focal.x / Tz;
+	float Sy = Focal.y / Tz;
+
+	// Same row-vector convention as positions (NOT mul(M, axis)).
+	float3 V0 = mul(float4(Axis0, 0.0), ResolvedView.TranslatedWorldToView).xyz;
+	float3 V1 = mul(float4(Axis1, 0.0), ResolvedView.TranslatedWorldToView).xyz;
+	float3 V2 = mul(float4(Axis2, 0.0), ResolvedView.TranslatedWorldToView).xyz;
+
+	float3 ViewPosJ = ViewPos;
+	float Rz = rcp(ViewPosJ.z);
+	float LimX = 1.3 * rcp(max(abs(ResolvedView.ViewToClip._m00), 1e-6));
+	float LimY = 1.3 * rcp(max(abs(ResolvedView.ViewToClip._m11), 1e-6));
+	float2 TanFov = clamp(ViewPosJ.xy * Rz, float2(-LimX, -LimY), float2(LimX, LimY));
+	ViewPosJ.xy = TanFov * ViewPosJ.z;
+
+	float2 J1 = Focal * Rz;
+	float2 J2 = -(J1 * ViewPosJ.xy) * Rz;
+	float3 T0 = float3(J1.x, 0.0, J2.x);
+	float3 T1 = float3(0.0, J1.y, J2.y);
+	float3 S0 = V0 * dot(V0, T0) + V1 * dot(V1, T0) + V2 * dot(V2, T0);
+	float3 S1 = V0 * dot(V0, T1) + V1 * dot(V1, T1) + V2 * dot(V2, T1);
+	float A = dot(T0, S0);
+	float B = dot(T0, S1);
+	float C = dot(T1, S1);
+
+	A += 0.3;
+	C += 0.3;
+
+	float Det = A * C - B * B;
+	float TraceOver2 = 0.5 * (A + C);
+	// Spark uses max(0.0) — max(0.1) culls isotropic kernel-only splats (holes).
+	float Term2 = sqrt(max(0.0, TraceOver2 * TraceOver2 - Det));
+	float Lambda1 = TraceOver2 + Term2;
+	float Lambda2 = max(0.0, TraceOver2 - Term2);
+
+	float2 Eigen0 = (abs(B) < 1e-8)
+		? ((A >= C) ? float2(1, 0) : float2(0, 1))
+		: normalize(float2(B, Lambda1 - A));
+	float2 Eigen1 = float2(Eigen0.y, -Eigen0.x);
+
+	float2 Basis0 = Eigen0 * min(Sqrt8 * sqrt(Lambda1), 1024.0);
+	float2 Basis1 = Eigen1 * min(Sqrt8 * sqrt(Lambda2), 1024.0);
+
+	OutAxisWorld0 = (Basis0.x / Sx) * ScreenX + (Basis0.y / Sy) * ScreenY;
+	OutAxisWorld1 = (Basis1.x / Sx) * ScreenX + (Basis1.y / Sy) * ScreenY;
+	OutInvCovCorner = float3(Sqrt8, Sqrt8, 0);
+}
+
+FVertexFactoryIntermediates GetVertexFactoryIntermediates(FVertexFactoryInput Input)
+{
+	uint SplatIndex = GaussianSplatVF.SortedIndexBuffer[Input.InstanceId];
+	float3 CenterLocal = GaussianSplatVF.PositionBuffer[SplatIndex];
+	float3 Scale = GaussianSplatVF.ScaleBuffer[SplatIndex] * GaussianSplatVF.SplatScale;
+	float4 Rot = GaussianSplatVF.RotationBuffer[SplatIndex];
+
+	float3 PointTranslatedWorldPosition = TransformLocalToTranslatedWorld(CenterLocal).xyz;
+
+	float3 TangentUp, TangentRight;
+	WL_GetPointTangents(TangentUp, TangentRight, PointTranslatedWorldPosition);
+
+	float3x3 R = WL_QuatToMatrix(Rot);
+	float3x3 LocalToWorld3x3 = GetLocalToWorld3x3();
+	float3 Axis0 = mul(LocalToWorld3x3, mul(R, float3(Scale.x, 0, 0)));
+	float3 Axis1 = mul(LocalToWorld3x3, mul(R, float3(0, Scale.y, 0)));
+	float3 Axis2 = mul(LocalToWorld3x3, mul(R, float3(0, 0, Scale.z)));
+
+	float3 Ellipse0, Ellipse1, InvCovCorner;
+	WL_ProjectSplatEllipse(
+		Axis0, Axis1, Axis2,
+		PointTranslatedWorldPosition,
+		TangentRight, TangentUp,
+		Ellipse0, Ellipse1, InvCovCorner);
+
+	float2 Corner = Input.Position.xy;
+	float3 VertexWorldOffset = Corner.x * Ellipse0 + Corner.y * Ellipse1;
+	float3 VertexWorldPosition = PointTranslatedWorldPosition + VertexWorldOffset;
+
+	FVertexFactoryIntermediates Intermediates;
+#if (VF_USE_PRIMITIVE_SCENE_DATA == 1)
+	Intermediates.SceneData = VF_GPUSCENE_GET_INTERMEDIATES(Input);
+#else
+	Intermediates.SceneData = GetSceneDataIntermediates();
+#endif
+	float3 ToCamera = WL_SafeNormalize(ResolvedView.TranslatedWorldCameraOrigin - PointTranslatedWorldPosition);
+
+	float3 ShadingNormal;
+	if (GaussianSplatVF.bEnableRelighting != 0u || GaussianSplatVF.bHasNormals != 0u)
+	{
+		ShadingNormal = WL_DeriveSplatNormal(SplatIndex, Scale, Rot, ToCamera);
+	}
+	else
+	{
+		ShadingNormal = WL_SafeNormalize(cross(TangentRight, TangentUp));
+		if (dot(ShadingNormal, ToCamera) < 0.0)
+		{
+			ShadingNormal = -ShadingNormal;
+		}
+	}
+
+	Intermediates.WorldPosition = VertexWorldPosition;
+	Intermediates.PointTranslatedWorldPosition = PointTranslatedWorldPosition;
+	Intermediates.TangentUp = TangentUp;
+	Intermediates.TangentRight = TangentRight;
+	Intermediates.TangentNormal = ShadingNormal;
+	Intermediates.InvCov2D = InvCovCorner;
+	Intermediates.Color = WL_GetSplatColor(SplatIndex, PointTranslatedWorldPosition, ShadingNormal);
+
+	return Intermediates;
+}
+
+FMaterialPixelParameters GetMaterialPixelParameters(FVertexFactoryInterpolantsVSToPS Interpolants, float4 SvPosition)
+{
+	FMaterialPixelParameters Result = MakeInitializedMaterialPixelParameters();
+
+	// GaussianSplats3D fragment: vPosition *= sqrt8; A = dot(v,v); discard A>8;
+	// opacity = exp(-0.5 * A) * splatAlpha
+	float2 Corner = Interpolants.TexCoord;
+	float Sqrt8 = max(Interpolants.InvCov2D.x, 2.82842712475);
+	float2 VPos = Corner * Sqrt8;
+	float A = dot(VPos, VPos);
+	float Alpha = 0.0;
+	if (A <= 8.0)
+	{
+		Alpha = min(1.0, exp(-0.5 * A) * Interpolants.Color.a);
+	}
+	if (Alpha < (1.0 / 255.0))
+	{
+		Alpha = 0.0;
+	}
+
+#if NUM_MATERIAL_TEXCOORDS
+	UNROLL
+	for (int CoordinateIndex = 0; CoordinateIndex < NUM_MATERIAL_TEXCOORDS; CoordinateIndex++)
+	{
+		Result.TexCoords[CoordinateIndex] = Corner * 0.5 + 0.5;
+	}
+#endif
+
+	// rgb = custom-lit / baked SH color from VF, a = opacity × Gaussian (Unlit Emissive/Opacity).
+	Result.VertexColor = float4(Interpolants.Color.rgb, Alpha);
+	Result.TangentToWorld = AssembleTangentToWorld(Interpolants.TangentToWorld0.xyz, Interpolants.TangentToWorld2);
+	Result.UnMirrored = Interpolants.TangentToWorld2.w;
+	Result.TwoSidedSign = 1;
+	Result.PrimitiveId = 0;
+	return Result;
+}
+
+FMaterialVertexParameters GetMaterialVertexParameters(
+	FVertexFactoryInput Input,
+	FVertexFactoryIntermediates Intermediates,
+	float3 WorldPosition,
+	float3x3 TangentToLocal,
+	bool bIsPreviousFrame = false)
+{
+	FMaterialVertexParameters Result = MakeInitializedMaterialVertexParameters();
+	Result.SceneData = Intermediates.SceneData;
+	Result.WorldPosition = WorldPosition;
+	// VS material eval: use point color; Gaussian applied in PS.
+	Result.VertexColor = Intermediates.Color;
+	// TangentToLocal is already world-space for this VF — do not multiply by LocalToWorld again.
+	Result.TangentToWorld = TangentToLocal;
+	Result.PrevFrameLocalToWorld = GetPrimitiveDataFromUniformBuffer().LocalToWorld;
+	return Result;
+}
+
+float4 VertexFactoryGetWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return float4(Intermediates.WorldPosition, 1);
+}
+
+float4 VertexFactoryGetRasterizedWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float4 TranslatedWorldPosition)
+{
+	return TranslatedWorldPosition;
+}
+
+float3 VertexFactoryGetPositionForVertexLighting(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates, float3 TranslatedWorldPosition)
+{
+	return TranslatedWorldPosition;
+}
+
+FVertexFactoryInterpolantsVSToPS VertexFactoryGetInterpolantsVSToPS(
+	FVertexFactoryInput Input,
+	FVertexFactoryIntermediates Intermediates,
+	FMaterialVertexParameters VertexParameters)
+{
+	FVertexFactoryInterpolantsVSToPS Interpolants = (FVertexFactoryInterpolantsVSToPS)0;
+	// Keep corner in [-1,1] for PS Gaussian (not 0..1 UVs).
+	Interpolants.TexCoord = Input.Position.xy;
+	Interpolants.TangentToWorld0 = half4(Intermediates.TangentRight, 0);
+	Interpolants.TangentToWorld2 = half4(Intermediates.TangentNormal, 1);
+	Interpolants.Color = float4(Intermediates.Color.rgb, Intermediates.Color.a);
+	Interpolants.InvCov2D = Intermediates.InvCov2D;
+
+#if INSTANCED_STEREO
+	Interpolants.PackedEyeIndex = 0;
+#endif
+
+	return Interpolants;
+}
+
+float4 VertexFactoryGetPreviousWorldPosition(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return VertexFactoryGetWorldPosition(Input, Intermediates);
+}
+
+float3x3 VertexFactoryGetTangentToLocal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	float3x3 TangentToLocal;
+	TangentToLocal[0] = Intermediates.TangentRight;
+	TangentToLocal[1] = Intermediates.TangentUp;
+	TangentToLocal[2] = Intermediates.TangentNormal;
+	return TangentToLocal;
+}
+
+#if INSTANCED_STEREO
+uint VertexFactoryGetEyeIndex(uint InstanceId)
+{
+	return 0;
+}
+#endif
+
+float4 VertexFactoryGetTranslatedPrimitiveVolumeBounds(FVertexFactoryInterpolantsVSToPS Interpolants)
+{
+	return 0;
+}
+
+float3 VertexFactoryGetWorldNormal(FVertexFactoryInput Input, FVertexFactoryIntermediates Intermediates)
+{
+	return Intermediates.TangentNormal;
+}

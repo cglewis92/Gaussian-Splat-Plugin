@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "ExampleWorld",
+  "splat": "splats/scene.spz",
+  "mesh": "mesh/collision.glb",
+  "coordinate_system": "opengl",
+  "metric_scale_factor": 1.0,
+  "ground_plane_offset": 0.0
+}

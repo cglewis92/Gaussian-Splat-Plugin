@@ -1,0 +1,703 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+StructuredBuffer<float3> PositionBuffer;
+StructuredBuffer<float3> ScaleBuffer;
+StructuredBuffer<float4> RotationBuffer;
+StructuredBuffer<float> OpacityBuffer;
+StructuredBuffer<float> SHBuffer;
+StructuredBuffer<float3> NormalBuffer;
+StructuredBuffer<uint> SortedIndexBuffer;
+
+float4x4 LocalToWorld;
+float4x4 TranslatedWorldToClip;
+float4x4 TranslatedWorldToView;
+float4x4 ClipToTranslatedWorld;
+float3 PreViewTranslation;
+float3 TranslatedWorldCameraOrigin;
+float3 ViewRight;
+float3 ViewUp;
+float2 ViewSize;
+float2 FocalLength;
+uint SHDegree;
+float SplatScale;
+float OpacityScale;
+float Kernel2DSize;
+float MinPixelRadius;
+float CoverageBoost;
+float MaxAnisotropy;
+uint Antialiased;
+uint UseJacobian;
+uint PremultiplyAlpha;
+/** 0 = full view-dependent SH (Marble), 1 = SH0 only (GBuffer inject albedo). */
+uint AlbedoMode;
+/** 1 = forward scene relight (SH0 × Dir/Sky + AmbientResidual). */
+uint RelightMode;
+uint bHasNormals;
+float AmbientResidual;
+float AmbientScale;
+float DirectionalScale;
+float LocalLightScale;
+float LightExposure;
+float3 DirectionalLightDirection;
+float3 DirectionalLightColor;
+float3 SkyLightColor;
+uint NumLocalLights;
+float4 LocalLightPosInvRadius[16];
+float4 LocalLightColorFalloff[16];
+float4 LocalLightSpotData[16];
+float4 LocalLightRectData[16];
+Texture2DArray MeshShadowAtlas;
+SamplerState MeshShadowSampler;
+uint MeshShadowsEnabled;
+uint NumLocalShadowLights;
+float ShadowBiasCm;
+float ShadowNormalBiasCm;
+float ShadowTexelSize;
+float4x4 DirWorldToClip;
+float4x4 LocalFaceWorldToClip[24];
+Texture2D MeshLightingTexture;
+SamplerState MeshLightingSampler;
+uint MeshLightingMode;
+float2 LightingViewRectMin;
+float2 LightingInvViewSize;
+float3 MeshAlbedo;
+
+static const float2 CornerTable[6] = {
+	float2(-1, -1), float2(1, -1), float2(-1, 1),
+	float2(1, -1), float2(1, 1), float2(-1, 1)
+};
+
+float3 SafeNormalize(float3 V)
+{
+	return V * rsqrt(max(dot(V, V), 1e-8));
+}
+
+float3x3 QuatToMatrix(float4 Q)
+{
+	float X = Q.x, Y = Q.y, Z = Q.z, W = Q.w;
+	return float3x3(
+		1 - 2 * (Y * Y + Z * Z), 2 * (X * Y - Z * W), 2 * (X * Z + Y * W),
+		2 * (X * Y + Z * W), 1 - 2 * (X * X + Z * Z), 2 * (Y * Z - X * W),
+		2 * (X * Z - Y * W), 2 * (Y * Z + X * W), 1 - 2 * (X * X + Y * Y));
+}
+
+float3 EvalSHDC(uint SplatIndex)
+{
+	uint Base = SplatIndex * (3u * (SHDegree + 1u) * (SHDegree + 1u));
+	float3 C = float3(SHBuffer[Base + 0], SHBuffer[Base + 1], SHBuffer[Base + 2]);
+	return max(C * 0.28209479177387814 + 0.5, 0.0);
+}
+
+float3 EvalSH(uint SplatIndex, float3 ViewDir)
+{
+	uint Degree = min(SHDegree, 3u);
+	uint Base = SplatIndex * (3u * (SHDegree + 1u) * (SHDegree + 1u));
+	float3 Color = float3(SHBuffer[Base + 0], SHBuffer[Base + 1], SHBuffer[Base + 2]);
+	const float C0 = 0.28209479177387814;
+	Color = Color * C0 + 0.5;
+
+	float x = ViewDir.x;
+	float y = ViewDir.y;
+	float z = ViewDir.z;
+
+	if (Degree >= 1)
+	{
+		const float C1 = 0.4886025119029199;
+		float3 sh1 = float3(SHBuffer[Base + 3], SHBuffer[Base + 4], SHBuffer[Base + 5]);
+		float3 sh2 = float3(SHBuffer[Base + 6], SHBuffer[Base + 7], SHBuffer[Base + 8]);
+		float3 sh3 = float3(SHBuffer[Base + 9], SHBuffer[Base + 10], SHBuffer[Base + 11]);
+		Color += C1 * (-y * sh1 + z * sh2 - x * sh3);
+	}
+
+	if (Degree >= 2)
+	{
+		float xx = x * x, yy = y * y, zz = z * z;
+		float xy = x * y, yz = y * z, xz = x * z;
+		const float C2_0 = 1.0925484305920792;
+		const float C2_1 = -1.0925484305920792;
+		const float C2_2 = 0.31539156525252005;
+		const float C2_3 = -1.0925484305920792;
+		const float C2_4 = 0.5462742152960396;
+		float3 sh4 = float3(SHBuffer[Base + 12], SHBuffer[Base + 13], SHBuffer[Base + 14]);
+		float3 sh5 = float3(SHBuffer[Base + 15], SHBuffer[Base + 16], SHBuffer[Base + 17]);
+		float3 sh6 = float3(SHBuffer[Base + 18], SHBuffer[Base + 19], SHBuffer[Base + 20]);
+		float3 sh7 = float3(SHBuffer[Base + 21], SHBuffer[Base + 22], SHBuffer[Base + 23]);
+		float3 sh8 = float3(SHBuffer[Base + 24], SHBuffer[Base + 25], SHBuffer[Base + 26]);
+		Color += C2_0 * xy * sh4 + C2_1 * yz * sh5 + C2_2 * (2.0 * zz - xx - yy) * sh6 + C2_3 * xz * sh7 + C2_4 * (xx - yy) * sh8;
+	}
+
+	if (Degree >= 3)
+	{
+		float xx = x * x, yy = y * y, zz = z * z;
+		float xy = x * y, yz = y * z, xz = x * z;
+		const float C3_0 = -0.5900435899266435;
+		const float C3_1 = 2.8906514240302305;
+		const float C3_2 = -0.4570457994644658;
+		const float C3_3 = 0.3731763325901154;
+		const float C3_4 = -0.4570457994644658;
+		const float C3_5 = 1.4453257120151152;
+		const float C3_6 = -0.5900435899266435;
+		float3 sh9  = float3(SHBuffer[Base + 27], SHBuffer[Base + 28], SHBuffer[Base + 29]);
+		float3 sh10 = float3(SHBuffer[Base + 30], SHBuffer[Base + 31], SHBuffer[Base + 32]);
+		float3 sh11 = float3(SHBuffer[Base + 33], SHBuffer[Base + 34], SHBuffer[Base + 35]);
+		float3 sh12 = float3(SHBuffer[Base + 36], SHBuffer[Base + 37], SHBuffer[Base + 38]);
+		float3 sh13 = float3(SHBuffer[Base + 39], SHBuffer[Base + 40], SHBuffer[Base + 41]);
+		float3 sh14 = float3(SHBuffer[Base + 42], SHBuffer[Base + 43], SHBuffer[Base + 44]);
+		float3 sh15 = float3(SHBuffer[Base + 45], SHBuffer[Base + 46], SHBuffer[Base + 47]);
+		Color += C3_0 * y * (3.0 * xx - yy) * sh9;
+		Color += C3_1 * xy * z * sh10;
+		Color += C3_2 * y * (4.0 * zz - xx - yy) * sh11;
+		Color += C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh12;
+		Color += C3_4 * x * (4.0 * zz - xx - yy) * sh13;
+		Color += C3_5 * z * (xx - yy) * sh14;
+		Color += C3_6 * x * (xx - 3.0 * yy) * sh15;
+	}
+
+	return max(Color, 0.0);
+}
+
+float3x3 LocalToWorld3x3()
+{
+	return (float3x3)LocalToWorld;
+}
+
+float3 DeriveSplatNormal(uint SplatIndex, float3 Scale, float4 Rot, float3 ToCameraTranslated)
+{
+	float3 WorldN;
+	if (bHasNormals != 0u)
+	{
+		WorldN = mul(LocalToWorld3x3(), NormalBuffer[SplatIndex]);
+		return SafeNormalize(WorldN);
+	}
+
+	float3 LocalN;
+	if (Scale.x <= Scale.y && Scale.x <= Scale.z)
+	{
+		LocalN = float3(1, 0, 0);
+	}
+	else if (Scale.y <= Scale.z)
+	{
+		LocalN = float3(0, 1, 0);
+	}
+	else
+	{
+		LocalN = float3(0, 0, 1);
+	}
+	float3x3 R = QuatToMatrix(Rot);
+	WorldN = mul(LocalToWorld3x3(), mul(R, LocalN));
+	WorldN = SafeNormalize(WorldN);
+	if (dot(WorldN, ToCameraTranslated) < 0.0)
+	{
+		WorldN = -WorldN;
+	}
+	return WorldN;
+}
+
+float ShadowNdotL(float3 WorldNormal, float3 L)
+{
+	// Mesh shadows supply occlusion; Lambert must be one-sided or cave walls light through.
+	float NdotL = saturate(dot(WorldNormal, L));
+	if (MeshShadowsEnabled == 0u)
+	{
+		NdotL = abs(dot(WorldNormal, L));
+		NdotL = NdotL * NdotL;
+	}
+	return NdotL;
+}
+
+float2 ClipToShadowUV(float4 Clip)
+{
+	float InvW = rcp(max(Clip.w, 1e-6));
+	return float2(Clip.x * InvW * 0.5 + 0.5, -Clip.y * InvW * 0.5 + 0.5);
+}
+
+float SampleShadowSlice(uint Slice, float2 UV, float ReceiverDepth, float Bias01)
+{
+	if (any(UV < 0.0) || any(UV > 1.0))
+	{
+		return 1.0;
+	}
+	float Acc = 0.0;
+	float2 Off = float2(ShadowTexelSize, ShadowTexelSize);
+	float2 UVs[4] = {
+		UV + float2(-Off.x, -Off.y),
+		UV + float2(Off.x, -Off.y),
+		UV + float2(-Off.x, Off.y),
+		UV + float2(Off.x, Off.y)
+	};
+	LOOP
+	for (uint s = 0u; s < 4u; s++)
+	{
+		float2 Suv = saturate(UVs[s]);
+		float Closest = MeshShadowAtlas.SampleLevel(MeshShadowSampler, float3(Suv, Slice), 0).r;
+		Acc += (ReceiverDepth > Closest + Bias01) ? 0.0 : 1.0;
+	}
+	return Acc * 0.25;
+}
+
+float SampleDirectionalMeshShadow(float3 WorldPos)
+{
+	float4 Clip = mul(float4(WorldPos, 1), DirWorldToClip);
+	if (Clip.w <= 0.0)
+	{
+		return 1.0;
+	}
+	float2 UV = ClipToShadowUV(Clip);
+	float Receiver = saturate(Clip.z / max(Clip.w, 1e-6));
+	return SampleShadowSlice(0u, UV, Receiver, ShadowBiasCm * 1e-4);
+}
+
+float SampleLocalMeshShadow(uint LightIndex, float3 WorldPos, float3 LightTranslated, float InvRadius, float3 PreViewT)
+{
+	if (MeshShadowsEnabled == 0u || LightIndex >= NumLocalShadowLights)
+	{
+		return 1.0;
+	}
+
+	float3 LightWorld = LightTranslated - PreViewT;
+	float3 Delta = WorldPos - LightWorld;
+	float3 AbsD = abs(Delta);
+	uint Face = 0u;
+	if (AbsD.x >= AbsD.y && AbsD.x >= AbsD.z)
+	{
+		Face = Delta.x >= 0.0 ? 0u : 1u;
+	}
+	else if (AbsD.y >= AbsD.z)
+	{
+		Face = Delta.y >= 0.0 ? 2u : 3u;
+	}
+	else
+	{
+		Face = Delta.z >= 0.0 ? 4u : 5u;
+	}
+
+	uint MatrixIndex = LightIndex * 6u + Face;
+	uint Slice = 1u + MatrixIndex;
+	float4 Clip = mul(float4(WorldPos, 1), LocalFaceWorldToClip[MatrixIndex]);
+	if (Clip.w <= 0.0)
+	{
+		return 1.0;
+	}
+	float2 UV = ClipToShadowUV(Clip);
+	float Receiver = saturate(length(Delta) * InvRadius);
+	float Bias01 = ShadowBiasCm * InvRadius;
+	return SampleShadowSlice(Slice, UV, Receiver, Bias01);
+}
+
+/** 0 outside every local light radius, 1 at a light. Spot cone and rect facing included. */
+float LocalLightsRadiusMask(float3 CenterTranslated)
+{
+	uint Count = min(NumLocalLights, 16u);
+	if (Count == 0u)
+	{
+		return 1.0;
+	}
+	float Mask = 0.0;
+	LOOP
+	for (uint i = 0u; i < Count; i++)
+	{
+		float4 PosInv = LocalLightPosInvRadius[i];
+		float3 ToLight = PosInv.xyz - CenterTranslated;
+		float DistSq = max(dot(ToLight, ToLight), 1e-4);
+		float Dist = sqrt(DistSq);
+		float InvRadius = PosInv.w;
+		float Window;
+		float FalloffExp = LocalLightColorFalloff[i].w;
+		if (FalloffExp <= 0.0)
+		{
+			float Ratio = saturate(Dist * InvRadius);
+			float Soft = 1.0 - Ratio * Ratio;
+			Window = Soft * Soft;
+		}
+		else
+		{
+			Window = pow(saturate(1.0 - Dist * InvRadius), FalloffExp);
+		}
+		float4 Spot = LocalLightSpotData[i];
+		if (Spot.w > -0.5)
+		{
+			float3 L = ToLight / Dist;
+			float InvCone = length(Spot.xyz);
+			float3 SpotDir = Spot.xyz / max(InvCone, 1e-4);
+			float CosTheta = dot(L, SpotDir);
+			float SpotFactor = saturate((CosTheta - Spot.w) * InvCone);
+			Window *= SpotFactor * SpotFactor;
+		}
+		else if (Spot.w < -1.5)
+		{
+			float3 L = ToLight / Dist;
+			float3 LightN = SafeNormalize(Spot.xyz);
+			if (dot(LightN, L) < 0.0)
+			{
+				Window = 0.0;
+			}
+		}
+		Mask = max(Mask, Window);
+	}
+	return Mask;
+}
+
+void SampleRectLightVector(float3 CenterTranslated, float3 LightTranslated, float4 Spot, float4 Rect, inout float3 ToLight, inout float DistSq, inout float Dist, inout float3 L, inout float Window)
+{
+	float3 LightN = SafeNormalize(Spot.xyz);
+	float HalfW = max(length(Rect.xyz), 1.0);
+	float3 Tangent = Rect.xyz / HalfW;
+	float HalfH = max(Rect.w, 1.0);
+	float3 Bitangent = SafeNormalize(cross(Tangent, LightN));
+	float3 Rel = CenterTranslated - LightTranslated;
+	float u = clamp(dot(Rel, Tangent), -HalfW, HalfW);
+	float v = clamp(dot(Rel, Bitangent), -HalfH, HalfH);
+	float3 Closest = LightTranslated + Tangent * u + Bitangent * v;
+	ToLight = Closest - CenterTranslated;
+	DistSq = max(dot(ToLight, ToLight), 1e-4);
+	Dist = sqrt(DistSq);
+	L = ToLight / Dist;
+	if (dot(LightN, L) < 0.0)
+	{
+		Window = 0.0;
+	}
+}
+
+float3 EvalLocalLights(float3 WorldNormal, float3 CenterTranslated, float3 WorldPos)
+{
+	float3 Sum = 0.0.xxx;
+	uint Count = min(NumLocalLights, 16u);
+	LOOP
+	for (uint i = 0u; i < Count; i++)
+	{
+		float4 PosInv = LocalLightPosInvRadius[i];
+		float3 ToLight = PosInv.xyz - CenterTranslated;
+		float DistSq = max(dot(ToLight, ToLight), 1e-4);
+		float Dist = sqrt(DistSq);
+		float3 L = ToLight / Dist;
+		float InvRadius = PosInv.w;
+		float FalloffExp = LocalLightColorFalloff[i].w;
+
+		float Window;
+		if (FalloffExp <= 0.0)
+		{
+			float Ratio = saturate(Dist * InvRadius);
+			float Soft = 1.0 - Ratio * Ratio;
+			Window = Soft * Soft;
+		}
+		else
+		{
+			Window = pow(saturate(1.0 - Dist * InvRadius), FalloffExp);
+		}
+
+		float4 Spot = LocalLightSpotData[i];
+		if (Spot.w > -0.5)
+		{
+			float InvCone = length(Spot.xyz);
+			float3 SpotDir = Spot.xyz / max(InvCone, 1e-4);
+			float CosTheta = dot(L, SpotDir);
+			float SpotFactor = saturate((CosTheta - Spot.w) * InvCone);
+			Window *= SpotFactor * SpotFactor;
+		}
+		else if (Spot.w < -1.5)
+		{
+			SampleRectLightVector(CenterTranslated, PosInv.xyz, Spot, LocalLightRectData[i], ToLight, DistSq, Dist, L, Window);
+		}
+		if (Window < 1e-6)
+		{
+			continue;
+		}
+
+		float Atten = Window;
+		if (FalloffExp <= 0.0)
+		{
+			Atten = Window / max(DistSq, 25.0);
+		}
+
+		float NdotL = ShadowNdotL(WorldNormal, L);
+		float Shadow = SampleLocalMeshShadow(i, WorldPos, PosInv.xyz, InvRadius, PreViewTranslation);
+		Sum += LocalLightColorFalloff[i].rgb * (Atten * NdotL * LocalLightScale * Shadow);
+	}
+	return Sum;
+}
+
+float3 ApplyCustomLighting(float3 Albedo, float3 WorldNormal, float3 CenterTranslated)
+{
+	float3 AlbedoSat = saturate(Albedo);
+	float3 WorldPos = CenterTranslated - PreViewTranslation + WorldNormal * ShadowNormalBiasCm;
+
+	float3 LocalDiffuse = EvalLocalLights(WorldNormal, CenterTranslated, WorldPos)
+		* max(LightExposure, 1e-6);
+
+	float3 Diffuse = LocalDiffuse;
+	float3 DirColorRaw = DirectionalLightColor;
+	float DirLum = max(max(DirColorRaw.r, DirColorRaw.g), DirColorRaw.b);
+	if (DirLum > 1e-4)
+	{
+		float3 L = DirectionalLightDirection;
+		if (dot(L, L) < 1e-6)
+		{
+			L = float3(0.0, 0.0, 1.0);
+		}
+		L = SafeNormalize(L);
+		float NdotL = ShadowNdotL(WorldNormal, L);
+		float Shadow = (MeshShadowsEnabled != 0u) ? SampleDirectionalMeshShadow(WorldPos) : 1.0;
+		Diffuse += DirColorRaw * (NdotL * DirectionalScale * Shadow);
+	}
+
+	float3 Ambient = SkyLightColor * (0.25 * AmbientScale);
+
+	float RadiusMask = LocalLightsRadiusMask(CenterTranslated);
+	float3 Lit = AlbedoSat * (Ambient + Diffuse) * RadiusMask;
+	Lit += AmbientResidual * AlbedoSat * RadiusMask;
+	return saturate(Lit);
+}
+
+void MainVS(
+	in uint VertexId : SV_VertexID,
+	in uint InstanceId : SV_InstanceID,
+	out float4 OutPos : SV_POSITION,
+	out nointerpolation float3 OutColor : TEXCOORD0,
+	out noperspective float2 OutVPos : TEXCOORD1,
+	out nointerpolation float OutOpacity : TEXCOORD2,
+	out float3 OutTranslatedWorld : TEXCOORD3,
+	out nointerpolation float3 OutWorldNormal : TEXCOORD4)
+{
+	const float Sqrt8 = 2.82842712475;
+
+	uint SplatIndex = SortedIndexBuffer[InstanceId];
+	float3 CenterLocal = PositionBuffer[SplatIndex];
+	float3 Scale = ScaleBuffer[SplatIndex] * SplatScale;
+	float4 Rot = RotationBuffer[SplatIndex];
+	float Opacity = saturate(OpacityBuffer[SplatIndex] * OpacityScale);
+
+	float3 CenterWorld = mul(float4(CenterLocal, 1), LocalToWorld).xyz;
+	float3 CenterTranslated = CenterWorld + PreViewTranslation;
+
+	float3 ViewPos3 = mul(float4(CenterTranslated, 1), TranslatedWorldToView).xyz;
+	// UE view: +Z forward. Discard behind camera (Spark discards OpenGL z>=0).
+	if (ViewPos3.z <= 1e-2 || Opacity < (1.0 / 255.0))
+	{
+		OutPos = float4(0, 0, 2, 1);
+		OutColor = 0;
+		OutVPos = 0;
+		OutOpacity = 0;
+		OutTranslatedWorld = 0;
+		OutWorldNormal = 0;
+		return;
+	}
+	float Tz = ViewPos3.z;
+
+	float3x3 R = QuatToMatrix(Rot);
+	// UE uniforms use row-vector mul(v, M) — same as CenterWorld above.
+	// mul(M, v) applies the transpose and makes Jacobian ellipses swim with the camera.
+	float3 A0 = mul(float4(mul(R, float3(Scale.x, 0, 0)), 0), LocalToWorld).xyz;
+	float3 A1 = mul(float4(mul(R, float3(0, Scale.y, 0)), 0), LocalToWorld).xyz;
+	float3 A2 = mul(float4(mul(R, float3(0, 0, Scale.z)), 0), LocalToWorld).xyz;
+
+	float2 Focal = max(abs(FocalLength), float2(8.0, 8.0));
+	float2 ViewSzEarly = max(ViewSize, float2(64.0, 64.0));
+	float CovScale = max(CoverageBoost, 1e-3);
+
+	float A0pix, B0pix, C0pix;
+	if (UseJacobian != 0u)
+	{
+		// Spark/Marble path: build Σ in *view* space, then Σ2 = J Σ_view J^T.
+		// (Avoids W_col transpose pitfalls; matches spark splatVertex.glsl.)
+		float3 V0 = mul(float4(A0, 0), TranslatedWorldToView).xyz;
+		float3 V1 = mul(float4(A1, 0), TranslatedWorldToView).xyz;
+		float3 V2 = mul(float4(A2, 0), TranslatedWorldToView).xyz;
+		float3x3 SigmaView = float3x3(
+			V0.x * V0.x + V1.x * V1.x + V2.x * V2.x,
+			V0.x * V0.y + V1.x * V1.y + V2.x * V2.y,
+			V0.x * V0.z + V1.x * V1.z + V2.x * V2.z,
+			V0.x * V0.y + V1.x * V1.y + V2.x * V2.y,
+			V0.y * V0.y + V1.y * V1.y + V2.y * V2.y,
+			V0.y * V0.z + V1.y * V1.z + V2.y * V2.z,
+			V0.x * V0.z + V1.x * V1.z + V2.x * V2.z,
+			V0.y * V0.z + V1.y * V1.z + V2.y * V2.z,
+			V0.z * V0.z + V1.z * V1.z + V2.z * V2.z);
+
+		// UE view +Z forward (Spark OpenGL uses -Z; abs focal + positive z keeps Σ2 identical).
+		float3 t = ViewPos3;
+		float invZ = rcp(t.z);
+		float2 lim = 1.3 * (ViewSzEarly * 0.5) / Focal;
+		t.xy = clamp(t.xy * invZ, -lim, lim) * t.z;
+		invZ = rcp(t.z);
+		float invZ2 = invZ * invZ;
+
+		// HLSL row ctor = mathematical J (Spark GLSL column ctor stores J^T).
+		float3x3 J = float3x3(
+			float3(Focal.x * invZ, 0.0, -(Focal.x * t.x) * invZ2),
+			float3(0.0, Focal.y * invZ, -(Focal.y * t.y) * invZ2),
+			float3(0.0, 0.0, 0.0));
+
+		float3x3 Cov = mul(J, mul(SigmaView, transpose(J)));
+		A0pix = Cov._m00 * CovScale;
+		B0pix = Cov._m01 * CovScale;
+		C0pix = Cov._m11 * CovScale;
+	}
+	else
+	{
+		// Legacy camera-plane projection (no shear).
+		float3 Right = SafeNormalize(ViewRight);
+		float3 Up = SafeNormalize(ViewUp);
+		float2 E0 = float2(dot(A0, Right), dot(A0, Up));
+		float2 E1 = float2(dot(A1, Right), dot(A1, Up));
+		float2 E2 = float2(dot(A2, Right), dot(A2, Up));
+		float Aw = E0.x * E0.x + E1.x * E1.x + E2.x * E2.x;
+		float Bw = E0.x * E0.y + E1.x * E1.y + E2.x * E2.y;
+		float Cw = E0.y * E0.y + E1.y * E1.y + E2.y * E2.y;
+		float Sx = Focal.x / Tz;
+		float Sy = Focal.y / Tz;
+		A0pix = Aw * Sx * Sx * CovScale;
+		B0pix = Bw * Sx * Sy * CovScale;
+		C0pix = Cw * Sy * Sy * CovScale;
+	}
+
+	float Kernel = max(Kernel2DSize, 0.0);
+	float A = A0pix + Kernel;
+	float B = B0pix;
+	float C = C0pix + Kernel;
+
+	// Mip-splatting / Spark blurAmount density compensation. Orientation-dependent:
+	// edge-on tiny DetOrig → ratio ≪ 1 → holes when orbiting. Classic Kerbl and
+	// GaussianSplats3D default (antialiased=false) add the 0.3 kernel WITHOUT this.
+	// Only enable when the SPZ was trained with AA (or r.WorldLabs.Antialiased=1).
+	// Refs: gsplat#117, GaussianSplats3D#142, Spark splatVertex.glsl blurAdjust.
+	if (Antialiased != 0u)
+	{
+		float DetOrig = max(A0pix * C0pix - B0pix * B0pix, 1e-12);
+		float DetBlur = max(A * C - B * B, 1e-12);
+		Opacity *= sqrt(DetOrig / DetBlur);
+		if (Opacity < (1.0 / 255.0))
+		{
+			OutPos = float4(0, 0, 2, 1);
+			OutColor = 0;
+			OutVPos = 0;
+			OutOpacity = 0;
+			OutTranslatedWorld = 0;
+			OutWorldNormal = 0;
+			return;
+		}
+	}
+
+	float Det = A * C - B * B;
+	float TraceOver2 = 0.5 * (A + C);
+	// Spark uses max(0.0). GS3D's max(0.1) makes Lambda2 negative for
+	// isotropic kernel-only Σ (A=C=0.3) and the cull below punches holes.
+	float Term2 = sqrt(max(0.0, TraceOver2 * TraceOver2 - Det));
+	float Lambda1 = TraceOver2 + Term2;
+	float Lambda2 = max(0.0, TraceOver2 - Term2);
+
+	if (MinPixelRadius > 0.0)
+	{
+		float MinVar = MinPixelRadius * MinPixelRadius;
+		Lambda1 = max(Lambda1, MinVar);
+		Lambda2 = max(Lambda2, MinVar);
+	}
+	// Clamp extreme anisotropy — numerical needles read as "shredded" surfaces.
+	if (MaxAnisotropy > 1.0 && Lambda2 > 1e-8)
+	{
+		float MaxL = Lambda2 * MaxAnisotropy * MaxAnisotropy;
+		Lambda1 = min(Lambda1, MaxL);
+	}
+	// Spark: keep kernel-sized splats; only drop if both axes are below min radius.
+	float R1 = Sqrt8 * sqrt(Lambda1);
+	float R2 = Sqrt8 * sqrt(Lambda2);
+	if (R1 <= MinPixelRadius && R2 <= MinPixelRadius)
+	{
+		OutPos = float4(0, 0, 2, 1);
+		OutColor = 0;
+		OutVPos = 0;
+		OutOpacity = 0;
+		OutTranslatedWorld = 0;
+		OutWorldNormal = 0;
+		return;
+	}
+
+	float2 Eigen0 = (abs(B) < 1e-8)
+		? ((A >= C) ? float2(1, 0) : float2(0, 1))
+		: normalize(float2(B, Lambda1 - A));
+	// Stable eigen sign — prevents frame-to-frame quad flips / boiling.
+	if (Eigen0.x < 0.0)
+	{
+		Eigen0 = -Eigen0;
+	}
+	float2 Eigen1 = float2(Eigen0.y, -Eigen0.x);
+
+	// Pixel extents (sqrt8 · σ), Spark-like max radius.
+	float2 Basis0 = Eigen0 * min(R1, 512.0);
+	float2 Basis1 = Eigen1 * min(R2, 512.0);
+
+	float2 Corner = CornerTable[VertexId % 6];
+	float2 PixelOffset = Corner.x * Basis0 + Corner.y * Basis1;
+
+	// Screen-aligned quad at constant center depth.
+	// PixelOffset is in view-Y-up / cov2D space (same as Focal*view/z). UE clip +Y is up,
+	// so do NOT negate Y — a minus here flipped Jacobian shear and caused radial shredding.
+	float4 CenterClip = mul(float4(CenterTranslated, 1), TranslatedWorldToClip);
+	float2 ViewSz = max(ViewSize, float2(64.0, 64.0));
+	float2 NdcOffset = float2(
+		PixelOffset.x * (2.0 / ViewSz.x),
+		PixelOffset.y * (2.0 / ViewSz.y));
+	OutPos = float4(CenterClip.xy + NdcOffset * CenterClip.w, CenterClip.z, CenterClip.w);
+	{
+		float4 TWorldH = mul(OutPos, ClipToTranslatedWorld);
+		OutTranslatedWorld = TWorldH.xyz / max(TWorldH.w, 1e-6);
+	}
+
+	float3 ViewDirUE = SafeNormalize(TranslatedWorldCameraOrigin - CenterTranslated);
+	// SH coeffs stay in OpenGL/RUB; inverse of OpenGL→UE (-Z,X,Y).
+	float3 ViewDirSH = float3(ViewDirUE.y, ViewDirUE.z, -ViewDirUE.x);
+
+	if (RelightMode != 0u)
+	{
+		OutColor = saturate(EvalSHDC(SplatIndex));
+		OutWorldNormal = DeriveSplatNormal(SplatIndex, Scale, Rot, ViewDirUE);
+	}
+	else if (AlbedoMode != 0u)
+	{
+		OutColor = saturate(EvalSHDC(SplatIndex));
+		OutWorldNormal = float3(0, 0, 1);
+	}
+	else
+	{
+		OutColor = saturate(EvalSH(SplatIndex, ViewDirSH));
+		OutWorldNormal = float3(0, 0, 1);
+	}
+	OutVPos = Corner * Sqrt8;
+	OutOpacity = Opacity;
+}
+
+void MainPS(
+	in float4 Pos : SV_POSITION,
+	in nointerpolation float3 Color : TEXCOORD0,
+	in noperspective float2 VPos : TEXCOORD1,
+	in nointerpolation float Opacity : TEXCOORD2,
+	in float3 TranslatedWorld : TEXCOORD3,
+	in nointerpolation float3 WorldNormal : TEXCOORD4,
+	out float4 OutColor : SV_Target0)
+{
+	// GaussianSplats3D fragment model (vPosition already scaled by sqrt8 in VS).
+	float A = dot(VPos, VPos);
+	if (A > 8.0)
+	{
+		discard;
+	}
+	// Spark / GS3D allow peak α up to 1; the old 0.99 clamp left soft holes.
+	float Alpha = min(1.0, exp(-0.5 * A) * Opacity);
+	if (Alpha < (1.0 / 255.0))
+	{
+		discard;
+	}
+	float3 LitColor = Color;
+	if (RelightMode != 0u)
+	{
+		LitColor = ApplyCustomLighting(Color, WorldNormal, TranslatedWorld);
+	}
+	if (PremultiplyAlpha != 0u)
+	{
+		OutColor = float4(LitColor * Alpha, Alpha);
+	}
+	else
+	{
+		OutColor = float4(LitColor, Alpha);
+	}
+}

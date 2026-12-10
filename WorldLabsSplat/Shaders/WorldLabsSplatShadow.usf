@@ -1,0 +1,40 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+StructuredBuffer<float3> CollisionPositionBuffer;
+StructuredBuffer<uint> CollisionIndexBuffer;
+float4x4 LocalToWorld;
+float4x4 WorldToClip;
+float3 LightWorldPos;
+float LightInvRadius;
+/** 0 = linear distance / radius (point/spot cube faces). 1 = clip Z (directional). */
+uint ShadowDepthMode;
+
+void MainVS(
+	in uint VertexId : SV_VertexID,
+	out float4 OutPos : SV_POSITION,
+	out float OutDepth01 : TEXCOORD0)
+{
+	uint Index = CollisionIndexBuffer[VertexId];
+	float3 LocalPos = CollisionPositionBuffer[Index];
+	float3 WorldPos = mul(float4(LocalPos, 1), LocalToWorld).xyz;
+	float4 Clip = mul(float4(WorldPos, 1), WorldToClip);
+	OutPos = Clip;
+
+	if (ShadowDepthMode == 1u)
+	{
+		OutDepth01 = saturate(Clip.z / max(Clip.w, 1e-6));
+	}
+	else
+	{
+		OutDepth01 = saturate(length(WorldPos - LightWorldPos) * LightInvRadius);
+	}
+}
+
+void MainPS(
+	in float4 Pos : SV_POSITION,
+	in float Depth01 : TEXCOORD0,
+	out float OutDepth : SV_Target0)
+{
+	OutDepth = Depth01;
+}

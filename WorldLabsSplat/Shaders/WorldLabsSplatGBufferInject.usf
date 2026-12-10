@@ -1,0 +1,58 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+// Fullscreen Volinga-style GBuffer inject: splat albedo → BaseColor + Emissive residual.
+// Must pair with FScreenVertexShaderVS (AddFullscreenPass): VS outputs SV_POSITION only.
+// Caller binds a dummy RT for SV_Target1 so proxy-mesh normals in GBufferA are preserved.
+
+Texture2D SplatAlbedoTexture;
+SamplerState SplatAlbedoSampler;
+float2 ViewRectMin;
+float2 InvViewSize;
+float AmbientResidual;
+float MinAlpha;
+uint DebugMode;
+
+void MainPS(
+	in float4 SvPosition : SV_POSITION,
+	out float4 OutEmissive : SV_Target0,
+	out float4 OutNormal : SV_Target1,
+	out float4 OutMSR : SV_Target2,
+	out float4 OutBaseColor : SV_Target3)
+{
+	// Albedo RT is ViewRect-sized; SvPosition is in absolute viewport pixels.
+	float2 UV = (SvPosition.xy - ViewRectMin) * InvViewSize;
+	float4 Albedo = SplatAlbedoTexture.SampleLevel(SplatAlbedoSampler, UV, 0);
+	if (Albedo.a < MinAlpha)
+	{
+		discard;
+	}
+
+	if (DebugMode == 3u)
+	{
+		OutEmissive = float4(Albedo.aaa, 1);
+		OutNormal = 0;
+		OutMSR = float4(0, 0, 1, 0.00392);
+		OutBaseColor = float4(Albedo.aaa, Albedo.a);
+		return;
+	}
+
+	float3 Color = Albedo.rgb / max(Albedo.a, 1e-5);
+
+	if (DebugMode == 4u)
+	{
+		// BaseColor visualization (unlit albedo coverage).
+		OutEmissive = float4(Color, 1);
+		OutNormal = 0;
+		OutMSR = float4(0, 0, 1, 0.00392);
+		OutBaseColor = float4(Color, Albedo.a);
+		return;
+	}
+
+	float3 Emissive = Color * AmbientResidual;
+
+	OutEmissive = float4(Emissive, Albedo.a);
+	OutNormal = float4(0, 0, 0, 0);
+	OutMSR = float4(0.0, 0.0, 1.0, 0.00392);
+	OutBaseColor = float4(Color, Albedo.a);
+}

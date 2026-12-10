@@ -1,0 +1,61 @@
+#include "/Engine/Public/Platform.ush"
+
+StructuredBuffer<float3> PositionBuffer;
+RWStructuredBuffer<float> SortKeys;
+RWStructuredBuffer<uint> SortedIndices;
+float3 CameraWorldPosition;
+uint NumPoints;
+uint SortCapacity;
+
+[numthreads(256, 1, 1)]
+void BuildSortKeysCS(uint3 DTid : SV_DispatchThreadID)
+{
+	uint i = DTid.x;
+	if (i >= SortCapacity)
+	{
+		return;
+	}
+
+	if (i >= NumPoints)
+	{
+		// Padding for power-of-two bitonic: +inf keys sort to the end in ascending order.
+		SortKeys[i] = asfloat(0x7F7FFFFF);
+		SortedIndices[i] = 0u;
+		return;
+	}
+
+	float3 P = PositionBuffer[i];
+	float3 D = P - CameraWorldPosition;
+	// Larger distance first for back-to-front alpha blending → sort descending by storing -dist
+	SortKeys[i] = -dot(D, D);
+	SortedIndices[i] = i;
+}
+
+uint Stage;
+uint Pass;
+
+[numthreads(256, 1, 1)]
+void BitonicSortCS(uint3 DTid : SV_DispatchThreadID)
+{
+	uint i = DTid.x;
+	uint j = i ^ Pass;
+	if (j <= i || i >= SortCapacity || j >= SortCapacity)
+	{
+		return;
+	}
+
+	bool Ascending = ((i & Stage) == 0);
+	float Ki = SortKeys[i];
+	float Kj = SortKeys[j];
+	uint Ii = SortedIndices[i];
+	uint Ij = SortedIndices[j];
+
+	bool Swap = Ascending ? (Ki > Kj) : (Ki < Kj);
+	if (Swap)
+	{
+		SortKeys[i] = Kj;
+		SortKeys[j] = Ki;
+		SortedIndices[i] = Ij;
+		SortedIndices[j] = Ii;
+	}
+}

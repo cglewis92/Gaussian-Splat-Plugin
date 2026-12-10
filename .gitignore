@@ -1,0 +1,32 @@
+# World Labs Unreal Plugin
+_ref_GaussianSplats3D/
+.vs/
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+*.sln
+*.suo
+*.vcxproj*
+*.opendb
+*.opensdf
+*.sdf
+*.user
+*.aps
+
+# Large third-party trees (keep required sources; ignore zstd extras)
+WorldLabsSplat/ThirdParty/zstd/tests/
+WorldLabsSplat/ThirdParty/zstd/doc/
+WorldLabsSplat/ThirdParty/zstd/programs/
+WorldLabsSplat/ThirdParty/zstd/contrib/
+WorldLabsSplat/ThirdParty/zstd/examples/
+WorldLabsSplat/ThirdParty/zstd/build/cmake/
+WorldLabsSplat/ThirdParty/zstd/build/meson/
+WorldLabsSplat/ThirdParty/zstd/build/VS*
+WorldLabsSplat/ThirdParty/zstd/.git/
+WorldLabsSplat/ThirdParty/spz/.git/
+WorldLabsSplat/ThirdParty/spz/tests/
+WorldLabsSplat/ThirdParty/spz/third_party/
+WorldLabsSplat/ThirdParty/spz/cli_tools/
+WorldLabsSplat/ThirdParty/spz/src/python/
+WorldLabsSplat/ThirdParty/spz/src/emscripten/
